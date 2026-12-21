@@ -1,18 +1,18 @@
-// Post a Slack notification when new articles are added to the vault.
+// Post a Discord notification when new articles are added to the vault.
 // Runs in GitHub Actions on push to main. Detects ADDED markdown files under
 // Articles/, derives each article's web URL (matching the site's slug logic),
-// and posts a message to a Slack Incoming Webhook (secret SLACK_WEBHOOK_URL).
+// and posts a message to a Discord channel webhook (secret DISCORD_WEBHOOK_URL).
 import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import https from "node:https";
 
-const webhook = process.env.SLACK_WEBHOOK_URL;
+const webhook = process.env.DISCORD_WEBHOOK_URL;
 const base = (process.env.SITE_BASE || "https://lea-loft.sigongan.com").replace(/\/+$/, "");
 const before = process.env.BEFORE_SHA || "";
 const after = process.env.AFTER_SHA || "";
 
 if (!webhook) {
-  console.log("SLACK_WEBHOOK_URL secret is not set — skipping (add it in repo Settings → Secrets).");
+  console.log("DISCORD_WEBHOOK_URL secret is not set — skipping (add it in repo Settings → Secrets).");
   process.exit(0);
 }
 
@@ -77,36 +77,56 @@ function parse(file) {
 
 const articles = added.map(parse);
 const lines = articles.map((a) => {
-  const url = `${base}/articles/${encodeURIComponent(a.slug)}`;
-  return `• <${url}|${a.title}>${a.category ? `  _(${a.category})_` : ""}`;
+  const slug = encodeURIComponent(a.slug).replace(/\(/g, "%28").replace(/\)/g, "%29"); // ( ) would end the link early
+  const url = `${base}/articles/${slug}`;
+  const label = a.title.replace(/[\\[\]]/g, "\\$&"); // keep [ ] in titles from breaking the link
+  return `- [${label}](${url})${a.category ? ` (${a.category})` : ""}`;
 });
 const header =
   articles.length > 1
-    ? `:sparkles: Lea-Loft에 새 글 ${articles.length}개가 올라왔어요!`
-    : ":sparkles: Lea-Loft에 새 글이 올라왔어요!";
+    ? `Lea-Loft에 새 글 ${articles.length}개가 올라왔어요!`
+    : "Lea-Loft에 새 글이 올라왔어요!";
 
-const payload = JSON.stringify({ text: `${header}\n${lines.join("\n")}` });
+// Discord rejects content over 2000 characters — drop whole lines, never cut a link in half.
+const LIMIT = 2000;
+const kept = [];
+let size = header.length;
+for (const line of lines) {
+  if (size + 1 + line.length > LIMIT - 20) break; // room for the "외 N개" line
+  kept.push(line);
+  size += 1 + line.length;
+}
+if (kept.length < lines.length) kept.push(`외 ${lines.length - kept.length}개`);
 
-// --- post to Slack ---
+const payload = JSON.stringify({
+  content: `${header}\n${kept.join("\n")}`,
+  allowed_mentions: { parse: [] }, // a title must never ping @everyone
+});
+
+// --- post to Discord (204 No Content on success) ---
 const u = new URL(webhook);
 const req = https.request(
   {
     hostname: u.hostname,
     path: u.pathname + u.search,
     method: "POST",
-    headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+      "User-Agent": `DiscordBot (${base}, 1.0)`,
+    },
   },
   (res) => {
     let body = "";
     res.on("data", (d) => (body += d));
     res.on("end", () => {
-      console.log(`Slack responded ${res.statusCode}: ${body}`);
+      console.log(`Discord responded ${res.statusCode}: ${body}`);
       process.exit(res.statusCode && res.statusCode < 300 ? 0 : 1);
     });
   },
 );
 req.on("error", (e) => {
-  console.error("Failed to POST to Slack:", e);
+  console.error("Failed to POST to Discord:", e);
   process.exit(1);
 });
 req.write(payload);
